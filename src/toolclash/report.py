@@ -43,6 +43,7 @@ class ToolStats(BaseModel):
     flip_rate: float
     excluded: int = 0  # samples for this tool with no usable answer (not in the numbers above)
     first_steps: int = 0  # samples counted as right because they picked a sensible first step
+    asked_user: int = 0  # samples counted as right because they asked the user for missing details
     args_checked: int = 0  # right picks whose arguments were reported and checked
     args_ok: int = 0  # ... of which the arguments matched the tool's schema
 
@@ -74,6 +75,8 @@ class Summary(BaseModel):
     first_steps: dict[str, int] = Field(default_factory=dict)
     # tool -> problem -> count, for right picks whose arguments did not match the schema.
     arg_problems: dict[str, dict[str, int]] = Field(default_factory=dict)
+    # tool -> samples where the model asked the user for missing details (counted as right).
+    asked_user: dict[str, int] = Field(default_factory=dict)
 
     def save(self, path: str | Path) -> None:
         write_text(path, self.model_dump_json(indent=2))
@@ -104,13 +107,17 @@ def summarize(run: BenchRun) -> Summary:
     args_checked: Counter[str] = Counter()
     args_ok: Counter[str] = Counter()
     arg_problems: dict[str, Counter[str]] = defaultdict(Counter)
+    asked_user: Counter[str] = Counter()
     for pick in run.picks:
         if pick.error:  # truncated / refused: no decision was made, so it is not a pick at all
             excluded[pick.error] += 1
             excluded_for[_label(pick.expected)] += 1
             continue
         exp, got = _label(pick.expected), _label(pick.picked)
-        if pick.first_step:  # a sensible first step, e.g. looking someone up before emailing them
+        if getattr(pick, "asked_user", False):  # asked for a missing address or ID: a fair reply
+            asked_user[exp] += 1
+            got = exp
+        elif pick.first_step:  # a sensible first step, e.g. looking someone up before emailing them
             first_steps[f"{exp} -> {got}"] += 1
             first_steps_for[exp] += 1
             got = exp
@@ -149,6 +156,7 @@ def summarize(run: BenchRun) -> Summary:
             flip_rate=flips / len(qids) if qids else 0.0,
             excluded=excluded_for[name],
             first_steps=first_steps_for[name],
+            asked_user=asked_user[name],
             args_checked=args_checked[name],
             args_ok=args_ok[name],
         )
@@ -186,6 +194,7 @@ def summarize(run: BenchRun) -> Summary:
         tracks_errors=run.tracks_errors,
         first_steps=dict(first_steps),
         arg_problems={tool: dict(problems) for tool, problems in arg_problems.items() if problems},
+        asked_user=dict(asked_user),
     )
 
 
@@ -252,6 +261,12 @@ def print_summary(
         console.print(
             f"{sum(s.first_steps.values())} samples picked a sensible first step instead of the "
             f"expected tool, counted as right: {steps}", soft_wrap=True,
+        )
+    if s.asked_user:
+        asked = ", ".join(f"{escape(tool)} x{n}" for tool, n in sorted(s.asked_user.items(), key=lambda kv: -kv[1]))
+        console.print(
+            f"{sum(s.asked_user.values())} samples asked the user for a missing detail instead of guessing, "
+            f"counted as right: {asked}", soft_wrap=True,
         )
     console.print()
 

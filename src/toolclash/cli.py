@@ -241,6 +241,9 @@ def generate(
     first_steps = sum(bool(q.also_ok) for q in qs.questions)
     if first_steps:
         console.print(f"{first_steps} questions have a sensible first step besides the expected tool")
+    ask_ok = sum(q.ask_ok for q in qs.questions)
+    if ask_ok:
+        console.print(f"{ask_ok} questions leave out a detail, so asking the user for it is also fine")
     tricky = list(dict.fromkeys(
         f"{q.expected} / {q.distractor}" for q in qs.questions if q.kind == "ambiguous" and q.expected < q.distractor
     ))
@@ -258,6 +261,10 @@ def run(
     split: Annotated[str, typer.Option(help=f"{', '.join(SPLITS[:-1])} or {SPLITS[-1]}.")] = "dev",
     concurrency: ConcurrencyOpt = 1,
     system_prompt: SystemPromptOpt = None,
+    resume: Annotated[
+        Path | None,
+        typer.Option(help="A run.partial.json from a run that stopped: keep its answers, ask only the rest."),
+    ] = None,
 ) -> None:
     """Ask the model which tool it would call for every question, several times each."""
     _utf8_output()
@@ -266,6 +273,9 @@ def run(
         toolset = load_tools(tools)
         qs = QuestionSet.load(questions)
         model = _with_system_prompt(get_provider(provider), system_prompt)
+        earlier = BenchRun.load(resume) if resume else None
+        if earlier is not None:
+            console.print(f"resuming: {len(earlier.picks)} answers already paid for are kept")
         if model.name == qs.generator and not model.name.startswith("fake"):
             err.print(
                 "[yellow]warning:[/yellow] benching with the same model that wrote the questions; "
@@ -274,7 +284,7 @@ def run(
         with Progress(console=console, transient=True) as bar:
             task = bar.add_task("asking", total=None)
             result = run_bench(
-                toolset, qs, model, samples=samples, split=split, concurrency=concurrency,
+                toolset, qs, model, samples=samples, split=split, concurrency=concurrency, resume=earlier,
                 progress=lambda done, total: bar.update(task, completed=done, total=total),
             )
     except KeyboardInterrupt as e:
@@ -379,6 +389,14 @@ def compare(
     candidate: Annotated[Path, typer.Argument(help="run.json after the change.")],
     max_accuracy_drop: Annotated[float, typer.Option(help="Fail if accuracy drops more than this.")] = 0.10,
     max_stability_drop: Annotated[float, typer.Option(help="Fail if stability drops more than this.")] = 0.10,
+    significance: Annotated[
+        float,
+        typer.Option(min=0.0, max=1.0, help="Fail only if a drop this large would happen by chance less "
+                     "often than this (Fisher exact test); larger drops that chance could explain only warn."),
+    ] = 0.05,
+    strict: Annotated[
+        bool, typer.Option("--strict", help="Fail on every drop past the threshold, even one chance could explain.")
+    ] = False,
 ) -> None:
     """CI gate: exit 1 if any existing tool got worse between two runs."""
     _utf8_output()
@@ -388,8 +406,10 @@ def compare(
     except (ValueError, OSError) as e:
         _fail(str(e))
     result = compare_summaries(
-        before, after, max_accuracy_drop=max_accuracy_drop, max_stability_drop=max_stability_drop
+        before, after, max_accuracy_drop=max_accuracy_drop, max_stability_drop=max_stability_drop,
+        alpha=1.0 if strict else significance,
     )
+    ascii_only = _ascii_only()
     if result.new_tools:
         console.print(f"new tools: {escape(', '.join(result.new_tools))}")
     if result.removed_tools:
@@ -409,10 +429,15 @@ def compare(
             "note: a run from an earlier toolclash version counted cut-off and refused replies "
             "as 'no tool', so usable answers were not compared; re-run it to include that check"
         )
+    for r in result.possible:
+        console.print(
+            f"[yellow]WARN[/yellow] {escape(r.describe(result.new_tools, ascii_only=ascii_only))}: "
+            "could be chance; more questions or samples (-n) would tell", soft_wrap=True,
+        )
     if result.passed:
-        console.print("[green]PASS[/green] no existing tool regressed")
+        note = f" ({len(result.possible)} possible regressions above could be chance)" if result.possible else ""
+        console.print(f"[green]PASS[/green] no existing tool regressed{note}")
         return
-    ascii_only = _ascii_only()
     for r in result.regressions:
         console.print(f"[red]FAIL[/red] {escape(r.describe(result.new_tools, ascii_only=ascii_only))}")
     raise typer.Exit(code=1)

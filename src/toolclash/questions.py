@@ -51,6 +51,9 @@ class Question(BaseModel):
     # Other tools that are a sensible FIRST call for this request (e.g. looking up a person's
     # address before emailing them). Picking one is a reasonable plan, not a confusion.
     also_ok: list[str] = Field(default_factory=list)
+    # The request leaves out something the tool needs (an address, an ID) that no tool can
+    # provide, so asking the user instead of calling a tool is a reasonable reply.
+    ask_ok: bool = False
 
 
 class QuestionSet(BaseModel):
@@ -95,13 +98,19 @@ def generate_questions(
     names = set(tools.names())
 
     def keep(qid: str, text: str, expected: str | None, kind: Kind, distractor: str | None,
-             also_ok: list[str]) -> None:
+             also_ok: list[str], ask_ok: bool = False) -> None:
         ok = [t for t in dict.fromkeys(also_ok) if t in names and t != expected][:2] if expected else []
-        questions.append(_make(qid, text, expected, kind, distractor, heldout_fraction, ok))
+        question = _make(qid, text, expected, kind, distractor, heldout_fraction, ok)
+        # Asking is only fair when no tool can fetch the detail: if the writer also named a
+        # sensible first call (say lookup_user), the agent should use it rather than ask.
+        question.ask_ok = bool(ask_ok and expected and not ok)
+        questions.append(question)
 
     for tool in tools.tools if per_tool > 0 else []:
-        for i, (text, also_ok) in enumerate(_ask(provider, _direct_prompt(tool, per_tool, tools, messy), per_tool)):
-            keep(f"{tool.name}-direct-{i}", text, tool.name, "direct", None, also_ok)
+        for i, (text, also_ok, ask_ok) in enumerate(
+            _ask(provider, _direct_prompt(tool, per_tool, tools, messy), per_tool)
+        ):
+            keep(f"{tool.name}-direct-{i}", text, tool.name, "direct", None, also_ok, ask_ok)
 
     chosen: list[tuple[Tool, Tool]] = []
     if per_pair > 0 and pairs > 0:
@@ -109,11 +118,12 @@ def generate_questions(
     for a, b in chosen:
         for target, other in ((a, b), (b, a)):
             prompt = _ambiguous_prompt(target, other, per_pair, tools, messy)
-            for i, (text, also_ok) in enumerate(_ask(provider, prompt, per_pair)):
-                keep(f"{target.name}-vs-{other.name}-{i}", text, target.name, "ambiguous", other.name, also_ok)
+            for i, (text, also_ok, ask_ok) in enumerate(_ask(provider, prompt, per_pair)):
+                keep(f"{target.name}-vs-{other.name}-{i}", text, target.name, "ambiguous", other.name, also_ok,
+                     ask_ok)
 
     if no_tool:
-        for i, (text, _) in enumerate(_ask(provider, _no_tool_prompt(tools, no_tool), no_tool)):
+        for i, (text, _, _) in enumerate(_ask(provider, _no_tool_prompt(tools, no_tool), no_tool)):
             keep(f"none-{i}", text, None, "no_tool", None, [])
 
     return QuestionSet(generator=provider.name, tool_names=tools.names(), questions=questions)
@@ -187,7 +197,8 @@ def _schema_view(tool: Tool) -> dict[str, Any]:
 
 _STRINGS_REPLY = "Reply with a JSON array of strings only. No prose, no numbering, no code fences."
 _OBJECTS_REPLY = (
-    'Reply with a JSON array of objects, one per request: {"request": "...", "also_ok": [...]}. '
+    'Reply with a JSON array of objects, one per request: '
+    '{"request": "...", "also_ok": [...], "ask_ok": false}. '
     "No prose, no numbering, no code fences."
 )
 _MESSY = (
@@ -198,7 +209,10 @@ _ALSO_OK = (
     ' For each request, list in "also_ok" any of the other tools that would be a sensible '
     "FIRST call before this one, because the request lacks something only that tool can "
     "provide (for example looking up a person's address before emailing them). Usually "
-    "there is none: use []."
+    "there is none: use []. Set \"ask_ok\" to true when the request leaves out something the "
+    "tool needs, such as an address or an ID, that none of the tools can provide, so asking "
+    "the user for it first is a reasonable reply; otherwise false. If a tool could look the "
+    "detail up, list that tool in \"also_ok\" and set \"ask_ok\" to false."
 )
 
 
@@ -268,9 +282,9 @@ def _no_tool_prompt(tools: ToolSet, n: int) -> str:
 # --- helpers ------------------------------------------------------------------------------
 
 
-def _ask(provider: Provider, prompt: str, n: int) -> list[tuple[str, list[str]]]:
+def _ask(provider: Provider, prompt: str, n: int) -> list[tuple[str, list[str], bool]]:
     text = provider.complete(prompt)
-    items = parse_requests(text)
+    items = parse_request_items(text)
     if not items:
         raise GenerationError(f"generator returned no questions. Raw reply:\n{text[:500]}")
     return items[:n]
@@ -278,13 +292,19 @@ def _ask(provider: Provider, prompt: str, n: int) -> list[tuple[str, list[str]]]
 
 def parse_requests(text: str) -> list[tuple[str, list[str]]]:
     """Requests from a model reply: a JSON array of strings, or of {"request", "also_ok"} objects."""
+    return [(text, also_ok) for text, also_ok, _ in parse_request_items(text)]
+
+
+def parse_request_items(text: str) -> list[tuple[str, list[str], bool]]:
+    """Like parse_requests, plus each object's "ask_ok" flag (False for plain strings)."""
     out = []
     for item in _json_array(text):
         if isinstance(item, str) and item.strip():
-            out.append((item.strip(), []))
+            out.append((item.strip(), [], False))
         elif isinstance(item, dict) and isinstance(item.get("request"), str) and item["request"].strip():
             also = item.get("also_ok")
-            out.append((item["request"].strip(), [x for x in also if isinstance(x, str)] if isinstance(also, list) else []))
+            also_ok = [x for x in also if isinstance(x, str)] if isinstance(also, list) else []
+            out.append((item["request"].strip(), also_ok, item.get("ask_ok") is True))
     return out
 
 

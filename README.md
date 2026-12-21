@@ -93,12 +93,29 @@ A sample where the model gave no usable answer, because its reply was cut off at
 token limit or it refused, is not counted as "called no tool": `run` warns about it and
 `report` leaves it out of every number and says how many there were. If a run stops part
 way (API error, Ctrl-C), the picks made so far are kept in `run.partial.json` next to the
-output file. Files are always read and written as UTF-8, on every platform.
+output file; `toolclash run ... --resume run.partial.json` (same questions, model, `-n`
+and `--split`) keeps those answers and asks only the rest, so nothing you paid for is
+asked twice. Files are always read and written as UTF-8, on every platform.
+
+**The gate and chance.** With a few samples per tool, one question answered differently
+can move accuracy by 10+ points. So `compare` fails only on a drop past the threshold
+that chance would rarely produce (a one-sided Fisher exact test, `--significance 0.05`).
+A drop past the threshold that could be luck is printed as `WARN`, with the chance and,
+when a tool was added, whether the model ever actually picked the new tool for that
+tool's questions. `--strict` fails on every drop past the threshold. More questions or
+samples (`-n`) turn warnings into a clear answer either way.
 
 **First steps.** Some requests take two calls: to email Dana you may first look up her
 address. When writing a question, the generator also lists tools that are a sensible
 *first* call for it. Picking one of those counts as right, is not a confusion, and
 `report` lists how often it happened.
+
+**Asking for a missing detail.** "Reply saying yes and send the zoom link" leaves out a
+link that no tool can find. For requests like that the generator marks that asking the
+user is a reasonable reply. If a tool could look the detail up (an address book, an
+event list), the agent is expected to use it, and asking does not count. If the model then calls no tool and asks a question instead, it counts
+as right, and `report` lists how often. Calling no tool without asking, or asking when
+nothing was missing, still counts as a miss.
 
 **Arguments.** For every right pick, the arguments the model passed are checked against
 the tool's schema; `report` shows an "args ok" column and the most common problems

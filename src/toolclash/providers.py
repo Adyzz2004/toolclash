@@ -81,6 +81,8 @@ class Choice:
     # The arguments the model passed to the tool, when the provider reports them.
     # A string means they could not be read as a JSON object (a problem in itself).
     arguments: dict[str, Any] | str | None = None
+    # The model's text reply, when it called no tool (e.g. a question back to the user).
+    text: str | None = None
 
 
 class ProviderError(RuntimeError):
@@ -292,11 +294,15 @@ class OpenAIProvider:
             name = calls[0].function.name if calls else None
             raw_args = getattr(calls[0].function, "arguments", None) if calls else None
             problem = None if calls else _openai_problem(choice)
+            text = None if calls else getattr(choice.message, "content", None)
         except _REPLY_ERRORS as e:
             raise _unexpected_reply(self.name, self.client.base_url, f"{type(e).__name__}: {e}") from e
         if calls and not isinstance(name, str):
             raise _unexpected_reply(self.name, self.client.base_url, "a tool call without a name")
-        return Choice(tool=name, raw=resp, error=problem, arguments=_json_arguments(raw_args) if calls else None)
+        return Choice(
+            tool=name, raw=resp, error=problem, arguments=_json_arguments(raw_args) if calls else None,
+            text=text if isinstance(text, str) else None,
+        )
 
     def complete(self, prompt: str) -> str:
         resp = self._create(messages=[{"role": "user", "content": prompt}])
@@ -409,6 +415,7 @@ class AnthropicProvider:
         try:
             calls = [(b.name, getattr(b, "input", None)) for b in resp.content if b.type == "tool_use"]
             problem = _ANTHROPIC_PROBLEMS.get(resp.stop_reason)
+            texts = [b.text for b in resp.content if b.type == "text" and isinstance(getattr(b, "text", None), str)]
         except _REPLY_ERRORS as e:
             raise _unexpected_reply(self.name, self.client.base_url, f"{type(e).__name__}: {e}") from e
         if calls:
@@ -416,7 +423,7 @@ class AnthropicProvider:
             if not isinstance(name, str):
                 raise _unexpected_reply(self.name, self.client.base_url, "a tool call without a name")
             return Choice(tool=name, raw=resp, arguments=_json_arguments(arguments))
-        return Choice(tool=None, raw=resp, error=problem)
+        return Choice(tool=None, raw=resp, error=problem, text="".join(texts) or None)
 
     def complete(self, prompt: str) -> str:
         resp = self._create(messages=[{"role": "user", "content": prompt}])

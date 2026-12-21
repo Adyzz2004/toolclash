@@ -39,6 +39,9 @@ class Pick(BaseModel):
     # What the model passed to the tool, and what is wrong with it against the tool's schema.
     arguments: dict[str, Any] | str | None = None
     arg_problems: list[str] = Field(default_factory=list)
+    # No tool called, but the request lacked something the tool needs (Question.ask_ok) and
+    # the model asked the user for it. A reasonable reply, counted as right.
+    asked_user: bool = False
 
 
 class BenchRun(BaseModel):
@@ -91,8 +94,13 @@ def run_bench(
     split: str = "dev",
     progress: ProgressFn | None = None,
     concurrency: int = 1,
+    resume: BenchRun | None = None,
 ) -> BenchRun:
-    """Ask every question ``samples`` times. ``concurrency`` > 1 sends that many at once."""
+    """Ask every question ``samples`` times. ``concurrency`` > 1 sends that many at once.
+
+    ``resume`` is a partial run of the same benchmark (from ``BenchAborted.partial`` or a
+    saved ``run.partial.json``): its picks are kept and only the missing ones are asked.
+    """
     if concurrency < 1:
         raise ValueError(f"concurrency must be at least 1, got {concurrency}")
     names = set(tools.names())
@@ -112,8 +120,23 @@ def run_bench(
 
     tasks = [(q, i) for q in selected for i in range(samples)]
     results: dict[int, Pick] = {}  # task index -> pick, so picks keep question order
+    earlier_usage: dict[str, int] = {}
+    if resume is not None:
+        _check_resumable(resume, provider.name, samples, split, tools.names())
+        index_of = {(q.id, i): index for index, (q, i) in enumerate(tasks)}
+        for pick in resume.picks:
+            index = index_of.get((pick.question_id, pick.sample))
+            if index is None:
+                raise ValueError(
+                    f"the partial run has an answer for question {pick.question_id!r} (sample {pick.sample}), "
+                    "which this questions file does not ask; resume with the same questions file"
+                )
+            results[index] = pick
+        earlier_usage = resume.usage
+    pending = [index for index in range(len(tasks)) if index not in results]
 
     def result() -> BenchRun:
+        new_usage = provider.usage.as_dict()
         return BenchRun(
             provider=provider.name,
             generator=questions.generator,
@@ -121,7 +144,7 @@ def run_bench(
             split=split,
             tool_names=tools.names(),
             picks=[results[i] for i in sorted(results)],
-            usage=provider.usage.as_dict(),
+            usage={k: earlier_usage.get(k, 0) + new_usage.get(k, 0) for k in {*earlier_usage, *new_usage}},
             tracks_errors=True,
         )
 
@@ -130,12 +153,15 @@ def run_bench(
         choice = provider.choose_tool(q.text, tools)
         picked, args = choice.tool, getattr(choice, "arguments", None)
         checkable = picked in names and args is not None
+        reply = getattr(choice, "text", None)
+        asked = picked is None and q.ask_ok and isinstance(reply, str) and "?" in reply
         return Pick(
             question_id=q.id, kind=q.kind, expected=q.expected, picked=picked, sample=sample,
             error=getattr(choice, "error", None),
             first_step=picked is not None and picked != q.expected and picked in q.also_ok,
             arguments=args,
             arg_problems=argument_problems(args, tools.get(picked).parameters) if checkable else [],
+            asked_user=asked and not getattr(choice, "error", None),
         )
 
     def tick() -> None:
@@ -144,12 +170,12 @@ def run_bench(
 
     try:
         if concurrency == 1:
-            for index, task in enumerate(tasks):
-                results[index] = ask(task)
+            for index in pending:
+                results[index] = ask(tasks[index])
                 tick()
         else:
             pool = ThreadPoolExecutor(max_workers=concurrency)
-            futures = {pool.submit(ask, task): index for index, task in enumerate(tasks)}
+            futures = {pool.submit(ask, tasks[index]): index for index in pending}
             try:
                 for future in as_completed(futures):
                     results[futures[future]] = future.result()
@@ -167,3 +193,18 @@ def run_bench(
         raise BenchAborted(result(), e) from e
 
     return result()
+
+
+def _check_resumable(partial: BenchRun, provider: str, samples: int, split: str, tool_names: list[str]) -> None:
+    """A partial run can only be continued with the same model, samples, split and tools."""
+    problems = []
+    if partial.provider != provider:
+        problems.append(f"it was made with {partial.provider}, not {provider}")
+    if partial.samples != samples:
+        problems.append(f"it asked each question {partial.samples} times, not {samples} (-n)")
+    if partial.split != split:
+        problems.append(f"it used --split {partial.split}, not {split}")
+    if partial.tool_names != tool_names:
+        problems.append("its tool set is different")
+    if problems:
+        raise ValueError("cannot resume that run: " + "; ".join(problems))

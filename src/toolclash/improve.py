@@ -245,7 +245,7 @@ def _share_correct(picks: list[Pick]) -> dict[str, float]:
         if p.error:
             continue
         asked[p.question_id] += 1
-        right[p.question_id] += p.picked == p.expected or p.first_step
+        right[p.question_id] += p.picked == p.expected or p.first_step or p.asked_user
     return {q: right[q] / asked[q] for q in asked}
 
 
@@ -261,7 +261,7 @@ def _mistakes(texts: dict[str, str], picks: list[Pick]) -> list[dict[str, Any]]:
     shown: dict[tuple[str | None, str | None], set[str]] = {}
     out: list[dict[str, Any]] = []
     for p in picks:
-        if p.error or p.first_step or p.picked == p.expected or p.question_id not in texts:
+        if p.error or p.first_step or p.asked_user or p.picked == p.expected or p.question_id not in texts:
             continue
         key = (p.expected, p.picked)
         ids = shown.setdefault(key, set())
