@@ -1,0 +1,128 @@
+{
+  "tools": [
+    {
+      "name": "search_issues",
+      "description": "Find issues.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {"type": "string"},
+          "limit": {"type": "integer"}
+        },
+        "required": ["query"]
+      }
+    },
+    {
+      "name": "list_issues",
+      "description": "Get issues.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project": {"type": "string"},
+          "status": {"type": "string", "enum": ["open", "closed", "all"]},
+          "assignee": {"type": "string"}
+        },
+        "required": ["project"]
+      }
+    },
+    {
+      "name": "get_issue",
+      "description": "Get an issue.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "issue_id": {"type": "string"}
+        },
+        "required": ["issue_id"]
+      }
+    },
+    {
+      "name": "find_similar_issues",
+      "description": "Find issues for an issue.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "issue_id": {"type": "string"},
+          "limit": {"type": "integer"}
+        },
+        "required": ["issue_id"]
+      }
+    },
+    {
+      "name": "create_issue",
+      "description": "Add an issue.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project": {"type": "string"},
+          "title": {"type": "string"},
+          "body": {"type": "string"}
+        },
+        "required": ["project", "title"]
+      }
+    },
+    {
+      "name": "update_issue",
+      "description": "Change an issue.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "issue_id": {"type": "string"},
+          "title": {"type": "string"},
+          "body": {"type": "string"},
+          "labels": {"type": "array", "items": {"type": "string"}}
+        },
+        "required": ["issue_id"]
+      }
+    },
+    {
+      "name": "add_comment",
+      "description": "Add text to an issue.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "issue_id": {"type": "string"},
+          "text": {"type": "string"}
+        },
+        "required": ["issue_id", "text"]
+      }
+    },
+    {
+      "name": "close_issue",
+      "description": "Change an issue's state.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "issue_id": {"type": "string"},
+          "reason": {"type": "string", "enum": ["completed", "not_planned", "duplicate"]}
+        },
+        "required": ["issue_id"]
+      }
+    },
+    {
+      "name": "assign_issue",
+      "description": "Change an issue.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "issue_id": {"type": "string"},
+          "assignee": {"type": "string"}
+        },
+        "required": ["issue_id", "assignee"]
+      }
+    },
+    {
+      "name": "link_issues",
+      "description": "Connect issues.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "issue_id": {"type": "string"},
+          "other_issue_id": {"type": "string"},
+          "relation": {"type": "string", "enum": ["blocks", "duplicates", "relates_to"]}
+        },
+        "required": ["issue_id", "other_issue_id"]
+      }
+    }
+  ]
+}

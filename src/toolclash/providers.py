@@ -79,6 +79,10 @@ class ProviderError(RuntimeError):
     """
 
 
+class IncompleteReply(ProviderError):
+    """A text reply that was cut off (token limit) or refused, so it cannot be used."""
+
+
 def _describe_api_error(e: Exception, base_url: object) -> str:
     """One readable line from an OpenAI or Anthropic SDK exception: no HTML, no passwords."""
     status = getattr(e, "status_code", None)
@@ -290,9 +294,8 @@ class OpenAIProvider:
         except _REPLY_ERRORS as e:
             raise _unexpected_reply(self.name, self.client.base_url, f"{type(e).__name__}: {e}") from e
         if problem:
-            raise ProviderError(
-                f"{self.name}: the reply was {problem} (finish_reason {choice.finish_reason!r}) "
-                "before it finished writing questions"
+            raise IncompleteReply(
+                f"{self.name}: the reply was {problem} (finish_reason {choice.finish_reason!r}) before it was complete"
             )
         if content is not None and not isinstance(content, str):
             raise _unexpected_reply(self.name, self.client.base_url, "message content is not text")
@@ -395,9 +398,8 @@ class AnthropicProvider:
         except _REPLY_ERRORS as e:
             raise _unexpected_reply(self.name, self.client.base_url, f"{type(e).__name__}: {e}") from e
         if problem:
-            raise ProviderError(
-                f"{self.name}: the reply was {problem} (stop_reason {resp.stop_reason!r}) "
-                "before it finished writing questions"
+            raise IncompleteReply(
+                f"{self.name}: the reply was {problem} (stop_reason {resp.stop_reason!r}) before it was complete"
             )
         if not all(isinstance(t, str) for t in texts):
             raise _unexpected_reply(self.name, self.client.base_url, "a text block without text")
@@ -459,6 +461,8 @@ class FakeProvider:
         if not match:
             return "[]"
         req = json.loads(match.group(1))
+        if req["task"] == "improve":  # improve.py: return {tool: new description}
+            return json.dumps(_fake_rewrite(req))
         task, n = req["task"], int(req["n"])
         if task == "direct":
             lines = _fake_direct(req["tool"], n)
@@ -501,6 +505,19 @@ def _fake_ambiguous(target: dict[str, Any], distractor: dict[str, Any], n: int) 
         f"I want to {_verb(target)} (something like {_verb(distractor)}), {_args(target, i)}."
         for i in range(n)
     ]
+
+
+def _fake_rewrite(req: dict[str, Any]) -> dict[str, str]:
+    """A canned rewrite: each description gains a sentence naming what the tool does.
+
+    The fake bench picks tools by name and argument words, so this never changes its
+    score; it is only there so ``improve --provider fake`` runs end to end for free.
+    """
+    current = {t["name"]: t.get("description") or "" for t in req.get("tools", [])}
+    return {
+        name: f"{current.get(name, '')} Use this tool to {name.replace('_', ' ')}.".strip()
+        for name in req.get("rewrite", [])
+    }
 
 
 _FAKE_NO_TOOL = [

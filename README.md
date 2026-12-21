@@ -54,6 +54,30 @@ the report has something to show).
 | `ollama:<model>` | Ollama running locally; `OLLAMA_HOST` to point elsewhere |
 | `fake` / `fake:<flip-rate>` | nothing |
 
+## Improving descriptions
+
+```bash
+toolclash improve tools.json questions.json -o tools.improved.json \
+    --provider anthropic:<model> --writer anthropic:<model> --rounds 3 -n 3
+```
+
+`improve` tests your tools on the `dev` questions, asks the `--writer` model to rewrite
+the descriptions of the tools the model mixed up (it is shown those `dev` mistakes,
+never the held-out questions), re-tests each rewrite on `dev`, and keeps it only if at
+least 2 more questions got better than got worse. It then tests the original and the
+best rewrite on the held-out questions, question by question. The rewrite is
+recommended only if clearly more held-out questions got better than worse (a sign
+test: under a 10% chance that luck alone did it), the model does not call tools more
+often for questions that need none, and no tool got worse by more than `--max-drop`.
+Only then is `tools.improved.json` written, in the same format as your file with only
+descriptions changed. Small question sets rarely reach that bar, so generate enough
+questions. Neither output may be one of your input files. With no mistakes on `dev`
+it stops after one test run. It may suggest a rewrite, but it never renames,
+merges or removes tools: those decisions stay yours.
+
+`examples/confusing_tools.json` is a 10-tool issue tracker with deliberately vague,
+overlapping descriptions, for trying this out.
+
 ## What the numbers mean
 
 | Number | Meaning |
@@ -96,7 +120,7 @@ FAIL adding send_slack_message made get_doc 33 points worse on accuracy (100% â†
 ## Status
 
 Core pipeline complete: loaders, generator, runner, report, CI gate, cost
-estimate, five providers. Next: run on real public MCP servers and publish the
+estimate, five providers, and `improve` for suggesting better descriptions. Next: run on real public MCP servers and publish the
 numbers; concurrency for large runs; accuracy-vs-tool-count chart.
 
 ## Development

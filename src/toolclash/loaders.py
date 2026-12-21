@@ -13,6 +13,7 @@ Supported inputs:
 
 from __future__ import annotations
 
+import copy
 import json
 from collections.abc import Callable
 from pathlib import Path
@@ -110,6 +111,24 @@ _PARSERS: dict[str, Callable[[Any], ToolSet]] = {
 
 
 # --- helpers --------------------------------------------------------------------
+
+
+def set_descriptions(data: Any, descriptions: dict[str, str], fmt: SourceFormat | None = None) -> Any:
+    """A copy of raw tool JSON with some descriptions replaced and everything else kept.
+
+    Works on the file as it was loaded, in any supported format and wrapper, so an
+    improved tool file can be dropped in where the original was.
+    """
+    data = copy.deepcopy(data)
+    fmt = fmt or detect_format(data)
+    items = _wrapped_list(data) if isinstance(data, dict) else data
+    _check_list(items, fmt)
+    for item in items:
+        target = item.get("function", item) if fmt == "openai" else item
+        name = target.get("name")
+        if name in descriptions:
+            target["description"] = descriptions[name]
+    return data
 
 
 def _wrapped_list(data: dict[str, Any]) -> Any:

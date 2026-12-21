@@ -1,11 +1,13 @@
 """Command-line entry point. Run ``toolclash --help``.
 
-Pipeline:  inspect → generate → run → report → compare
+Pipeline:  inspect → generate → run → report → compare, and improve to suggest
+better descriptions for the tools the model mixes up.
 """
 
 from __future__ import annotations
 
 import codecs
+import json
 import os
 import stat
 import sys
@@ -23,9 +25,10 @@ from rich.progress import Progress
 from rich.table import Table
 
 from .bench import SPLITS, BenchAborted, BenchRun, run_bench
-from .fileio import check_file_name
+from .fileio import check_file_name, read_text, write_text
 from .gate import compare as compare_summaries
-from .loaders import load_tools
+from .improve import ImproveResult, WriterError, improve_descriptions
+from .loaders import load_tools, set_descriptions
 from .providers import ProviderError, get_provider
 from .questions import QuestionSet, generate_questions
 from .report import Summary, print_summary, summarize
@@ -363,6 +366,132 @@ def compare(
     for r in result.regressions:
         console.print(f"[red]FAIL[/red] {escape(r.describe(result.new_tools, ascii_only=ascii_only))}")
     raise typer.Exit(code=1)
+
+
+@app.command()
+def improve(
+    tools: ToolsArg,
+    questions: Annotated[Path, typer.Argument(help="questions.json from `generate` (needs dev and held-out questions).")],
+    out: Annotated[
+        Path, typer.Option("--out", "-o", help="Where to write the improved tool file (only if it is recommended).")
+    ],
+    provider: ProviderOpt = "fake",
+    writer: Annotated[
+        str | None,
+        typer.Option("--writer", "-w", help="Model that rewrites the descriptions (default: the --provider model)."),
+    ] = None,
+    rounds: Annotated[int, typer.Option(min=1, help="Rewrite-and-test rounds at most.")] = 3,
+    samples: Annotated[int, typer.Option("--samples", "-n", min=1, help="Times to ask each question per test.")] = 3,
+    max_chars: Annotated[int, typer.Option(min=50, help="Longest description the writer may write.")] = 500,
+    max_drop: Annotated[
+        float, typer.Option(min=0.0, max=1.0, help="Largest drop any tool may show on the held-out questions.")
+    ] = 0.05,
+    json_out: Annotated[Path | None, typer.Option("--json", help="Also write the full result as JSON.")] = None,
+) -> None:
+    """Suggest clearer descriptions for the tools the model mixes up; keep them only if they help."""
+    _utf8_output()
+    try:
+        outputs = [("-o", out)] + ([("--json", json_out)] if json_out else [])
+        for flag, path in outputs:
+            for label, source in (("tool file", tools), ("questions file", questions)):
+                if _same_file(path, source):
+                    raise ValueError(f"{flag} is your {label}: toolclash never overwrites its inputs")
+        if json_out and _same_file(json_out, out):
+            raise ValueError("-o and --json must be different files")
+        for _, path in outputs:
+            _check_output_path(path)
+        toolset = load_tools(tools)
+        raw = json.loads(read_text(tools))
+        qs = QuestionSet.load(questions)
+        bencher = get_provider(provider)
+        writer_model = get_provider(writer) if writer else bencher
+        dev, held = len(qs.subset("dev")), len(qs.subset("heldout"))
+        most = dev * samples * (rounds + 1) + rounds + 2 * held * samples
+        console.print(
+            f"testing with {escape(bencher.name)}, rewriting with {escape(writer_model.name)}: "
+            f"at most about {most} model calls"
+        )
+        result = improve_descriptions(
+            toolset, qs, bencher, writer_model, rounds=rounds, samples=samples, max_chars=max_chars,
+            max_drop=max_drop, log=lambda message: console.print(escape(message)),
+        )
+    except KeyboardInterrupt:
+        err.print("[red]interrupted[/red]: nothing was written")
+        raise typer.Exit(code=130) from None
+    except BenchAborted as e:
+        if not isinstance(e.cause, ProviderError):
+            traceback.print_exception(e.cause)
+        _fail(f"{e}; nothing was written")
+    except WriterError as e:  # a bug, not an API problem: keep the details
+        traceback.print_exception(e.cause)
+        _fail(f"{e}; nothing was written")
+    except (ValueError, OSError, RuntimeError, ImportError) as e:
+        _fail(f"{e}; nothing was written")
+
+    _print_improve(result, _ascii_only())
+    try:
+        if json_out:
+            write_text(json_out, result.model_dump_json(indent=2))
+        if result.recommended:
+            improved = set_descriptions(raw, result.descriptions, toolset.source_format)
+            write_text(out, json.dumps(improved, indent=2, ensure_ascii=False) + "\n")
+    except (OSError, ValueError) as e:
+        _fail(f"could not write the result: {getattr(e, 'strerror', None) or e}")
+    if result.recommended:
+        console.print(f"wrote the improved tool file to {escape(str(out))} (your original is unchanged)")
+    else:
+        console.print("no tool file written")
+
+
+def _same_file(a: Path, b: Path) -> bool:
+    """Whether two paths name one file, however they are spelled (case, \\\\?\\, UNC, links)."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:  # one of them does not exist yet: compare the spellings
+        return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def _print_improve(result: ImproveResult, ascii_only: bool) -> None:
+    verdict = "[green]RECOMMENDED[/green]" if result.recommended else "[yellow]NOT RECOMMENDED[/yellow]"
+    if not result.changes:
+        verdict = "[yellow]NO CHANGE[/yellow]"
+    console.print(f"\n{verdict}: {escape(result.reason)}")
+
+    def pct(x: float | None) -> str:
+        return "n/a" if x is None else f"{x * 100:.0f}%"
+
+    if result.best_dev is not None and result.changes:
+        rows = [("dev accuracy", result.baseline_dev.overall_accuracy, result.best_dev.overall_accuracy)]
+        if result.baseline_heldout and result.best_heldout:
+            rows += [
+                ("held-out accuracy", result.baseline_heldout.overall_accuracy, result.best_heldout.overall_accuracy),
+                ("held-out over-trigger", result.baseline_heldout.over_trigger_rate,
+                 result.best_heldout.over_trigger_rate),
+            ]
+        t = Table(box=box.ASCII if ascii_only else box.HEAVY_HEAD)
+        for col in ("", "before", "after"):
+            t.add_column(col, justify="left" if not col else "right")
+        for label, before, after in rows:
+            t.add_row(label, pct(before), pct(after))
+        console.print(t)
+        v = result.heldout_verdict
+        if v is not None:
+            console.print(
+                f"held-out questions answered better: {v.better}, worse: {v.worse} "
+                f"(chance this is luck: {v.p_value:.0%})"
+            )
+    for change in result.changes:
+        console.print(f"\n[bold]{escape(change.tool)}[/bold]")
+        console.print(f"  before: {escape(change.before or '(no description)')}", soft_wrap=True)
+        console.print(f"  after:  {escape(change.after)}", soft_wrap=True)
+    if result.gate is not None:
+        for r in result.gate.regressions:
+            console.print(f"[red]worse[/red] {escape(r.describe([], ascii_only=ascii_only))}")
+    for name, u in result.usage.items():
+        console.print(
+            f"usage {escape(name)}: calls={u.get('calls', 0)} "
+            f"tokens={u.get('input_tokens', 0)}in/{u.get('output_tokens', 0)}out"
+        )
 
 
 def _excluded_note(s: Summary) -> str:
