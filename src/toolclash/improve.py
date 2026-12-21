@@ -101,6 +101,7 @@ def improve_descriptions(
     max_chars: int = 500,
     max_drop: float = 0.05,
     log: ProgressFn | None = None,
+    concurrency: int = 1,
 ) -> ImproveResult:
     """Run the improve loop. ``bencher`` is the model being tested, ``writer`` rewrites."""
     say = log or (lambda message: None)
@@ -119,7 +120,7 @@ def improve_descriptions(
     dev_texts = {q.id: q.text for q in dev_questions}  # the writer only ever sees these
 
     def bench(toolset: ToolSet, split: str) -> tuple[Summary, list[Pick]]:
-        run = run_bench(toolset, questions, bencher, samples=samples, split=split)
+        run = run_bench(toolset, questions, bencher, samples=samples, split=split, concurrency=concurrency)
         return summarize(run), run.picks
 
     def usage() -> dict[str, dict[str, int]]:
@@ -244,7 +245,7 @@ def _share_correct(picks: list[Pick]) -> dict[str, float]:
         if p.error:
             continue
         asked[p.question_id] += 1
-        right[p.question_id] += p.picked == p.expected
+        right[p.question_id] += p.picked == p.expected or p.first_step
     return {q: right[q] / asked[q] for q in asked}
 
 
@@ -260,7 +261,7 @@ def _mistakes(texts: dict[str, str], picks: list[Pick]) -> list[dict[str, Any]]:
     shown: dict[tuple[str | None, str | None], set[str]] = {}
     out: list[dict[str, Any]] = []
     for p in picks:
-        if p.error or p.picked == p.expected or p.question_id not in texts:
+        if p.error or p.first_step or p.picked == p.expected or p.question_id not in texts:
             continue
         key = (p.expected, p.picked)
         ids = shown.setdefault(key, set())

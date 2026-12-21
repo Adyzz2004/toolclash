@@ -9,14 +9,17 @@ sampling reveals it.
 from __future__ import annotations
 
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from .argcheck import argument_problems
 from .fileio import read_text, write_text
 from .models import ToolSet
 from .providers import Provider, ProviderError
-from .questions import Kind, QuestionSet
+from .questions import Kind, Question, QuestionSet
 
 SPLITS = ("dev", "heldout", "all")
 
@@ -30,6 +33,12 @@ class Pick(BaseModel):
     # Set when the reply had no usable answer ("truncated", "refused"); see providers.Choice.
     # Such samples are left out of every score instead of counting as "called no tool".
     error: str | None = None
+    # The picked tool is not the expected one but a sensible FIRST step for this request
+    # (Question.also_ok), e.g. looking a person up before emailing them. Counted as right.
+    first_step: bool = False
+    # What the model passed to the tool, and what is wrong with it against the tool's schema.
+    arguments: dict[str, Any] | str | None = None
+    arg_problems: list[str] = Field(default_factory=list)
 
 
 class BenchRun(BaseModel):
@@ -81,7 +90,11 @@ def run_bench(
     samples: int = 5,
     split: str = "dev",
     progress: ProgressFn | None = None,
+    concurrency: int = 1,
 ) -> BenchRun:
+    """Ask every question ``samples`` times. ``concurrency`` > 1 sends that many at once."""
+    if concurrency < 1:
+        raise ValueError(f"concurrency must be at least 1, got {concurrency}")
     names = set(tools.names())
     mentioned = set(questions.tool_names)
     for q in questions.questions:
@@ -97,8 +110,8 @@ def run_bench(
     if not selected:
         raise ValueError(f"the questions file has no questions in the {split!r} split")
 
-    total = len(selected) * samples
-    picks: list[Pick] = []
+    tasks = [(q, i) for q in selected for i in range(samples)]
+    results: dict[int, Pick] = {}  # task index -> pick, so picks keep question order
 
     def result() -> BenchRun:
         return BenchRun(
@@ -107,23 +120,46 @@ def run_bench(
             samples=samples,
             split=split,
             tool_names=tools.names(),
-            picks=picks,
+            picks=[results[i] for i in sorted(results)],
             usage=provider.usage.as_dict(),
             tracks_errors=True,
         )
 
+    def ask(task: tuple[Question, int]) -> Pick:
+        q, sample = task
+        choice = provider.choose_tool(q.text, tools)
+        picked, args = choice.tool, getattr(choice, "arguments", None)
+        checkable = picked in names and args is not None
+        return Pick(
+            question_id=q.id, kind=q.kind, expected=q.expected, picked=picked, sample=sample,
+            error=getattr(choice, "error", None),
+            first_step=picked is not None and picked != q.expected and picked in q.also_ok,
+            arguments=args,
+            arg_problems=argument_problems(args, tools.get(picked).parameters) if checkable else [],
+        )
+
+    def tick() -> None:
+        if progress:
+            progress(len(results), len(tasks))
+
     try:
-        for q in selected:
-            for i in range(samples):
-                choice = provider.choose_tool(q.text, tools)
-                picks.append(
-                    Pick(
-                        question_id=q.id, kind=q.kind, expected=q.expected, picked=choice.tool,
-                        sample=i, error=getattr(choice, "error", None),
-                    )
-                )
-                if progress:
-                    progress(len(picks), total)
+        if concurrency == 1:
+            for index, task in enumerate(tasks):
+                results[index] = ask(task)
+                tick()
+        else:
+            pool = ThreadPoolExecutor(max_workers=concurrency)
+            futures = {pool.submit(ask, task): index for index, task in enumerate(tasks)}
+            try:
+                for future in as_completed(futures):
+                    results[futures[future]] = future.result()
+                    tick()
+            finally:  # on an error: stop what has not started, keep what has finished
+                pool.shutdown(wait=True, cancel_futures=True)
+                for future, index in futures.items():
+                    if index not in results and future.done() and not future.cancelled() \
+                            and future.exception() is None:
+                        results[index] = future.result()
     except KeyboardInterrupt as e:
         e.partial = result()  # type: ignore[attr-defined]
         raise

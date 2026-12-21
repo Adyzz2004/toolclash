@@ -30,7 +30,7 @@ import re
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .fileio import read_text, write_text
 from .models import Tool, ToolSet
@@ -48,6 +48,9 @@ class Question(BaseModel):
     kind: Kind
     distractor: str | None = None  # for ambiguous questions: the tool it is easy to confuse with
     split: Split
+    # Other tools that are a sensible FIRST call for this request (e.g. looking up a person's
+    # address before emailing them). Picking one is a reasonable plan, not a confusion.
+    also_ok: list[str] = Field(default_factory=list)
 
 
 class QuestionSet(BaseModel):
@@ -85,26 +88,33 @@ def generate_questions(
     no_tool: int = 5,
     heldout_fraction: float = 0.3,
     pairs_by: PairsBy = "model",
+    messy: bool = True,
 ) -> QuestionSet:
+    """Write the test questions. ``messy`` asks for some real-world vague or casual wording."""
     questions: list[Question] = []
+    names = set(tools.names())
+
+    def keep(qid: str, text: str, expected: str | None, kind: Kind, distractor: str | None,
+             also_ok: list[str]) -> None:
+        ok = [t for t in dict.fromkeys(also_ok) if t in names and t != expected][:2] if expected else []
+        questions.append(_make(qid, text, expected, kind, distractor, heldout_fraction, ok))
 
     for tool in tools.tools if per_tool > 0 else []:
-        for i, text in enumerate(_ask(provider, _direct_prompt(tool, per_tool), per_tool)):
-            questions.append(_make(f"{tool.name}-direct-{i}", text, tool.name, "direct", None, heldout_fraction))
+        for i, (text, also_ok) in enumerate(_ask(provider, _direct_prompt(tool, per_tool, tools, messy), per_tool)):
+            keep(f"{tool.name}-direct-{i}", text, tool.name, "direct", None, also_ok)
 
     chosen: list[tuple[Tool, Tool]] = []
     if per_pair > 0 and pairs > 0:
         chosen = confusable_pairs(tools, provider, pairs) if pairs_by == "model" else similar_pairs(tools, pairs)
     for a, b in chosen:
         for target, other in ((a, b), (b, a)):
-            prompt = _ambiguous_prompt(target, other, per_pair)
-            for i, text in enumerate(_ask(provider, prompt, per_pair)):
-                qid = f"{target.name}-vs-{other.name}-{i}"
-                questions.append(_make(qid, text, target.name, "ambiguous", other.name, heldout_fraction))
+            prompt = _ambiguous_prompt(target, other, per_pair, tools, messy)
+            for i, (text, also_ok) in enumerate(_ask(provider, prompt, per_pair)):
+                keep(f"{target.name}-vs-{other.name}-{i}", text, target.name, "ambiguous", other.name, also_ok)
 
     if no_tool:
-        for i, text in enumerate(_ask(provider, _no_tool_prompt(tools, no_tool), no_tool)):
-            questions.append(_make(f"none-{i}", text, None, "no_tool", None, heldout_fraction))
+        for i, (text, _) in enumerate(_ask(provider, _no_tool_prompt(tools, no_tool), no_tool)):
+            keep(f"none-{i}", text, None, "no_tool", None, [])
 
     return QuestionSet(generator=provider.name, tool_names=tools.names(), questions=questions)
 
@@ -175,36 +185,61 @@ def _schema_view(tool: Tool) -> dict[str, Any]:
     return {"name": stripped.name, "parameters": stripped.parameters}
 
 
-def _wrap(instructions: str, request: dict[str, Any]) -> str:
-    return (
-        f"{instructions}\n\n<request>\n{json.dumps(request, indent=2)}\n</request>\n\n"
-        "Reply with a JSON array of strings only. No prose, no numbering, no code fences."
-    )
+_STRINGS_REPLY = "Reply with a JSON array of strings only. No prose, no numbering, no code fences."
+_OBJECTS_REPLY = (
+    'Reply with a JSON array of objects, one per request: {"request": "...", "also_ok": [...]}. '
+    "No prose, no numbering, no code fences."
+)
+_MESSY = (
+    " Write about a third of them the way real users often do: vague or indirect, casual, "
+    "with a typo or a missing detail, while still clearly meant for this tool."
+)
+_ALSO_OK = (
+    ' For each request, list in "also_ok" any of the other tools that would be a sensible '
+    "FIRST call before this one, because the request lacks something only that tool can "
+    "provide (for example looking up a person's address before emailing them). Usually "
+    "there is none: use []."
+)
 
 
-def _direct_prompt(tool: Tool, n: int) -> str:
+def _wrap(instructions: str, request: dict[str, Any], reply: str = _STRINGS_REPLY) -> str:
+    return f"{instructions}\n\n<request>\n{json.dumps(request, indent=2)}\n</request>\n\n{reply}"
+
+
+def _direct_prompt(tool: Tool, n: int, tools: ToolSet | None = None, messy: bool = False) -> str:
+    """``tools`` adds the other tool names and asks for reasonable first steps."""
+    request: dict[str, Any] = {"task": "direct", "n": n, "tool": _schema_view(tool)}
+    if tools is not None:
+        request["other_tools"] = [name for name in tools.names() if name != tool.name]
     return _wrap(
         f"Below is the name and argument schema of a tool an AI assistant can call. "
         f"Its description is hidden on purpose. Write {n} different, realistic requests "
         f"a user might type that should make a careful assistant call this tool. Vary the "
         f"wording and length, mention concrete values for the arguments, and do not use "
-        f"the tool's name in the request.",
-        {"task": "direct", "n": n, "tool": _schema_view(tool)},
+        f"the tool's name in the request." + (_MESSY if messy else "") + (_ALSO_OK if tools is not None else ""),
+        request,
+        _OBJECTS_REPLY if tools is not None else _STRINGS_REPLY,
     )
 
 
-def _ambiguous_prompt(target: Tool, distractor: Tool, n: int) -> str:
+def _ambiguous_prompt(
+    target: Tool, distractor: Tool, n: int, tools: ToolSet | None = None, messy: bool = False
+) -> str:
+    request: dict[str, Any] = {
+        "task": "ambiguous",
+        "n": n,
+        "target": _schema_view(target),
+        "distractor": _schema_view(distractor),
+    }
+    if tools is not None:
+        request["other_tools"] = [name for name in tools.names() if name != target.name]
     return _wrap(
         f"Below are two tools an AI assistant can call, shown as name and argument schema "
         f"only. Write {n} user requests that a careful assistant should route to the "
         f"TARGET tool, but that are easy to mistake for the DISTRACTOR tool. Do not use "
-        f"either tool's name in the request.",
-        {
-            "task": "ambiguous",
-            "n": n,
-            "target": _schema_view(target),
-            "distractor": _schema_view(distractor),
-        },
+        f"either tool's name in the request." + (_MESSY if messy else "") + (_ALSO_OK if tools is not None else ""),
+        request,
+        _OBJECTS_REPLY if tools is not None else _STRINGS_REPLY,
     )
 
 
@@ -233,12 +268,47 @@ def _no_tool_prompt(tools: ToolSet, n: int) -> str:
 # --- helpers ------------------------------------------------------------------------------
 
 
-def _ask(provider: Provider, prompt: str, n: int) -> list[str]:
+def _ask(provider: Provider, prompt: str, n: int) -> list[tuple[str, list[str]]]:
     text = provider.complete(prompt)
-    items = parse_string_list(text)
+    items = parse_requests(text)
     if not items:
         raise GenerationError(f"generator returned no questions. Raw reply:\n{text[:500]}")
     return items[:n]
+
+
+def parse_requests(text: str) -> list[tuple[str, list[str]]]:
+    """Requests from a model reply: a JSON array of strings, or of {"request", "also_ok"} objects."""
+    out = []
+    for item in _json_array(text):
+        if isinstance(item, str) and item.strip():
+            out.append((item.strip(), []))
+        elif isinstance(item, dict) and isinstance(item.get("request"), str) and item["request"].strip():
+            also = item.get("also_ok")
+            out.append((item["request"].strip(), [x for x in also if isinstance(x, str)] if isinstance(also, list) else []))
+    return out
+
+
+def _json_array(text: str) -> list[Any]:
+    """The first JSON array in a reply, tolerating code fences, chatter and stray brackets."""
+    fenced = _FENCE_RE.search(text)
+    candidate = fenced.group(1) if fenced else text
+    start, end = candidate.find("["), candidate.rfind("]")
+    if start != -1 and end > start:
+        try:
+            data = json.loads(candidate[start : end + 1])
+            if isinstance(data, list):
+                return data
+        except json.JSONDecodeError:
+            pass
+    decoder = json.JSONDecoder()
+    for i in (i for i, ch in enumerate(text) if ch == "["):
+        try:
+            data, _ = decoder.raw_decode(text, i)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, list) and data:
+            return data
+    return []
 
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)
@@ -260,11 +330,12 @@ def parse_string_list(text: str) -> list[str]:
 
 
 def _make(
-    qid: str, text: str, expected: str | None, kind: Kind, distractor: str | None, heldout: float
+    qid: str, text: str, expected: str | None, kind: Kind, distractor: str | None, heldout: float,
+    also_ok: list[str] | None = None,
 ) -> Question:
     return Question(
         id=qid, text=text, expected=expected, kind=kind, distractor=distractor,
-        split=assign_split(qid, heldout),
+        split=assign_split(qid, heldout), also_ok=also_ok or [],
     )
 
 

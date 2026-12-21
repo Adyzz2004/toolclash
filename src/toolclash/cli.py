@@ -29,7 +29,7 @@ from .fileio import check_file_name, read_text, write_text
 from .gate import compare as compare_summaries
 from .improve import ImproveResult, WriterError, improve_descriptions
 from .loaders import load_tools, set_descriptions
-from .providers import ProviderError, get_provider
+from .providers import Provider, ProviderError, get_provider
 from .questions import QuestionSet, generate_questions
 from .report import Summary, print_summary, summarize
 
@@ -48,6 +48,27 @@ ProviderOpt = Annotated[
         help="fake, fake:<flip-rate>, openai:<model>, anthropic:<model>, gemini:<model>, ollama:<model>",
     ),
 ]
+
+
+ConcurrencyOpt = Annotated[
+    int,
+    typer.Option(min=1, max=64, help="Requests sent at the same time (faster; mind your API rate limits)."),
+]
+SystemPromptOpt = Annotated[
+    Path | None,
+    typer.Option(help="A text file with your agent's own system prompt, to test with it instead of the default."),
+]
+
+
+def _with_system_prompt(provider: Provider, path: Path | None) -> Provider:
+    """Give the benched model your agent's system prompt (the fake ignores it)."""
+    if path is not None:
+        text = read_text(path).strip()
+        if not text:
+            raise ValueError(f"{path} is empty")
+        if hasattr(provider, "system_prompt"):
+            provider.system_prompt = text  # type: ignore[attr-defined]
+    return provider
 
 
 def _fail(message: str) -> NoReturn:
@@ -187,6 +208,9 @@ def generate(
             "confuse) or 'names' (most shared words in tool and argument names).",
         ),
     ] = "model",
+    clean: Annotated[
+        bool, typer.Option("--clean", help="Only tidy, textbook requests (default: about a third are messy).")
+    ] = False,
 ) -> None:
     """Generate test questions from the tool schemas (descriptions are hidden from the generator)."""
     _utf8_output()
@@ -199,6 +223,7 @@ def generate(
         qs = generate_questions(
             toolset, gen, per_tool=per_tool, pairs=pairs, per_pair=per_pair,
             no_tool=no_tool, heldout_fraction=heldout, pairs_by=pairs_by,  # type: ignore[arg-type]
+            messy=not clean,
         )
         if not qs.questions:  # (not _fail here: typer.Exit is a RuntimeError, caught below)
             raise ValueError("nothing to generate: --per-tool, --pairs and --no-tool are all 0")
@@ -210,8 +235,12 @@ def generate(
     console.print(
         f"wrote {len(qs.questions)} questions to {escape(str(out))}  "
         f"(direct {kinds['direct']}, ambiguous {kinds['ambiguous']}, no-tool {kinds['no_tool']}; "
-        f"{held} held out)  generator={escape(gen.name)}  calls={gen.usage.calls}"
+        f"{held} held out)  generator={escape(gen.name)}  calls={gen.usage.calls}  "
+        f"tokens={gen.usage.input_tokens}in/{gen.usage.output_tokens}out"
     )
+    first_steps = sum(bool(q.also_ok) for q in qs.questions)
+    if first_steps:
+        console.print(f"{first_steps} questions have a sensible first step besides the expected tool")
     tricky = list(dict.fromkeys(
         f"{q.expected} / {q.distractor}" for q in qs.questions if q.kind == "ambiguous" and q.expected < q.distractor
     ))
@@ -227,6 +256,8 @@ def run(
     provider: ProviderOpt = "fake",
     samples: Annotated[int, typer.Option("--samples", "-n", min=1, help="Times to ask each question.")] = 5,
     split: Annotated[str, typer.Option(help=f"{', '.join(SPLITS[:-1])} or {SPLITS[-1]}.")] = "dev",
+    concurrency: ConcurrencyOpt = 1,
+    system_prompt: SystemPromptOpt = None,
 ) -> None:
     """Ask the model which tool it would call for every question, several times each."""
     _utf8_output()
@@ -234,7 +265,7 @@ def run(
         _check_output_path(out)
         toolset = load_tools(tools)
         qs = QuestionSet.load(questions)
-        model = get_provider(provider)
+        model = _with_system_prompt(get_provider(provider), system_prompt)
         if model.name == qs.generator and not model.name.startswith("fake"):
             err.print(
                 "[yellow]warning:[/yellow] benching with the same model that wrote the questions; "
@@ -243,7 +274,7 @@ def run(
         with Progress(console=console, transient=True) as bar:
             task = bar.add_task("asking", total=None)
             result = run_bench(
-                toolset, qs, model, samples=samples, split=split,
+                toolset, qs, model, samples=samples, split=split, concurrency=concurrency,
                 progress=lambda done, total: bar.update(task, completed=done, total=total),
             )
     except KeyboardInterrupt as e:
@@ -319,6 +350,10 @@ def report(
     price_out: Annotated[
         float | None, typer.Option(help="Provider's output price per million tokens.")
     ] = None,
+    matrix: Annotated[
+        bool | None,
+        typer.Option("--matrix/--no-matrix", help="Show the full confusion matrix (default: up to 12 tools)."),
+    ] = None,
 ) -> None:
     """Print the confusion matrix, per-tool stats and most confused pairs."""
     _utf8_output()
@@ -329,7 +364,7 @@ def report(
     except (ValueError, OSError) as e:
         _fail(str(e))
     prices = (price_in, price_out) if price_in is not None and price_out is not None else None
-    print_summary(summary, console, max_pairs=top, prices=prices, ascii_only=_ascii_only())
+    print_summary(summary, console, max_pairs=top, prices=prices, ascii_only=_ascii_only(), full_matrix=matrix)
     if json_out:
         try:
             summary.save(json_out)
@@ -402,6 +437,8 @@ def improve(
         float, typer.Option(min=0.0, max=1.0, help="Largest drop any tool may show on the held-out questions.")
     ] = 0.05,
     json_out: Annotated[Path | None, typer.Option("--json", help="Also write the full result as JSON.")] = None,
+    concurrency: ConcurrencyOpt = 1,
+    system_prompt: SystemPromptOpt = None,
 ) -> None:
     """Suggest clearer descriptions for the tools the model mixes up; keep them only if they help."""
     _utf8_output()
@@ -418,7 +455,7 @@ def improve(
         toolset = load_tools(tools)
         raw = json.loads(read_text(tools))
         qs = QuestionSet.load(questions)
-        bencher = get_provider(provider)
+        bencher = _with_system_prompt(get_provider(provider), system_prompt)
         writer_model = get_provider(writer) if writer else bencher
         dev, held = len(qs.subset("dev")), len(qs.subset("heldout"))
         most = dev * samples * (rounds + 1) + rounds + 2 * held * samples
@@ -428,7 +465,7 @@ def improve(
         )
         result = improve_descriptions(
             toolset, qs, bencher, writer_model, rounds=rounds, samples=samples, max_chars=max_chars,
-            max_drop=max_drop, log=lambda message: console.print(escape(message)),
+            max_drop=max_drop, log=lambda message: console.print(escape(message)), concurrency=concurrency,
         )
     except KeyboardInterrupt:
         err.print("[red]interrupted[/red]: nothing was written")

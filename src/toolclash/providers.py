@@ -19,6 +19,7 @@ import json
 import os
 import random
 import re
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 from urllib.parse import urlsplit, urlunsplit
@@ -31,6 +32,11 @@ SYSTEM_PROMPT = (
     "the request, do not call any tool; reply with one short sentence instead."
 )
 
+# How often the SDK retries rate limits (429), overloads and network errors before giving
+# up. It waits as the API asks (retry-after) with backoff; long runs, and --concurrency,
+# can brush against per-minute limits, which the SDK's default of 2 retries cannot ride out.
+SDK_MAX_RETRIES = 6
+
 # Providers reject an empty schema; this is the smallest valid "no arguments" schema.
 _EMPTY_SCHEMA: dict[str, Any] = {"type": "object", "properties": {}}
 
@@ -42,12 +48,14 @@ class Usage:
     calls: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def add(self, input_tokens: int | None, output_tokens: int | None) -> None:
-        self.calls += 1
-        # Some OpenAI-compatible servers send odd values here; count only real numbers.
-        self.input_tokens += input_tokens if isinstance(input_tokens, int) else 0
-        self.output_tokens += output_tokens if isinstance(output_tokens, int) else 0
+        with self._lock:  # --concurrency: several threads add to the same counters
+            self.calls += 1
+            # Some OpenAI-compatible servers send odd values here; count only real numbers.
+            self.input_tokens += input_tokens if isinstance(input_tokens, int) else 0
+            self.output_tokens += output_tokens if isinstance(output_tokens, int) else 0
 
     def as_dict(self) -> dict[str, int]:
         return {
@@ -70,6 +78,9 @@ class Choice:
     tool: str | None
     raw: Any = None  # the provider's own response object, kept for debugging
     error: str | None = None
+    # The arguments the model passed to the tool, when the provider reports them.
+    # A string means they could not be read as a JSON object (a problem in itself).
+    arguments: dict[str, Any] | str | None = None
 
 
 class ProviderError(RuntimeError):
@@ -227,6 +238,7 @@ class OpenAIProvider:
         self.temperature = temperature
         self.name = f"{label}:{model}"
         self.usage = Usage()
+        self.system_prompt = SYSTEM_PROMPT  # replace with your agent's own prompt to test with it
         self._api_error = openai.APIError
         self._sdk_error = openai.OpenAIError
         url = base_url or os.environ.get("OPENAI_BASE_URL")
@@ -240,7 +252,7 @@ class OpenAIProvider:
                     "URL; check the host and port, and percent-encode special characters in a login"
                 ) from None
         try:
-            self.client = openai.OpenAI(base_url=base_url, api_key=api_key)
+            self.client = openai.OpenAI(base_url=base_url, api_key=api_key, max_retries=SDK_MAX_RETRIES)
         except openai.OpenAIError as e:  # raised right away when no API key is set
             raise ProviderError(f"{self.name}: {_scrub(_one_line(str(e)))}") from e
 
@@ -268,7 +280,7 @@ class OpenAIProvider:
     def choose_tool(self, question: str, tools: ToolSet) -> Choice:
         resp = self._create(
             messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": self.system_prompt},
                 {"role": "user", "content": question},
             ],
             tools=to_openai_tools(tools),
@@ -278,12 +290,13 @@ class OpenAIProvider:
             choice = resp.choices[0]
             calls = choice.message.tool_calls or []
             name = calls[0].function.name if calls else None
+            raw_args = getattr(calls[0].function, "arguments", None) if calls else None
             problem = None if calls else _openai_problem(choice)
         except _REPLY_ERRORS as e:
             raise _unexpected_reply(self.name, self.client.base_url, f"{type(e).__name__}: {e}") from e
         if calls and not isinstance(name, str):
             raise _unexpected_reply(self.name, self.client.base_url, "a tool call without a name")
-        return Choice(tool=name, raw=resp, error=problem)
+        return Choice(tool=name, raw=resp, error=problem, arguments=_json_arguments(raw_args) if calls else None)
 
     def complete(self, prompt: str) -> str:
         resp = self._create(messages=[{"role": "user", "content": prompt}])
@@ -300,6 +313,19 @@ class OpenAIProvider:
         if content is not None and not isinstance(content, str):
             raise _unexpected_reply(self.name, self.client.base_url, "message content is not text")
         return content or ""
+
+
+def _json_arguments(raw: Any) -> dict[str, Any] | str | None:
+    """OpenAI sends arguments as a JSON string; anything but an object is kept as text."""
+    if raw is None:
+        return None  # not reported, so not checked
+    if isinstance(raw, dict):
+        return raw
+    try:
+        value = json.loads(raw) if isinstance(raw, str) else None
+    except json.JSONDecodeError:
+        value = None
+    return value if isinstance(value, dict) else str(raw)
 
 
 def _openai_problem(choice: Any) -> str | None:
@@ -334,6 +360,7 @@ class AnthropicProvider:
         self.max_tokens = max_tokens
         self.name = f"anthropic:{model}"
         self.usage = Usage()
+        self.system_prompt = SYSTEM_PROMPT  # replace with your agent's own prompt to test with it
         self._api_error = anthropic.APIError
         # Raised when ANTHROPIC_CONFIG_DIR / ANTHROPIC_PROFILE point at no usable login,
         # either right here or when a request is built.
@@ -341,7 +368,7 @@ class AnthropicProvider:
         # Any other client-side SDK error, e.g. an expired `ant auth login` that fails to refresh.
         self._sdk_error = anthropic.AnthropicError
         try:
-            self.client = anthropic.Anthropic()
+            self.client = anthropic.Anthropic(max_retries=SDK_MAX_RETRIES)
         except self._credentials_error as e:
             raise ProviderError(self._no_credentials(e)) from e
         except self._sdk_error as e:
@@ -375,19 +402,20 @@ class AnthropicProvider:
 
     def choose_tool(self, question: str, tools: ToolSet) -> Choice:
         resp = self._create(
-            system=SYSTEM_PROMPT,
+            system=self.system_prompt,
             messages=[{"role": "user", "content": question}],
             tools=to_anthropic_tools(tools),
         )
         try:
-            names = [b.name for b in resp.content if b.type == "tool_use"]
+            calls = [(b.name, getattr(b, "input", None)) for b in resp.content if b.type == "tool_use"]
             problem = _ANTHROPIC_PROBLEMS.get(resp.stop_reason)
         except _REPLY_ERRORS as e:
             raise _unexpected_reply(self.name, self.client.base_url, f"{type(e).__name__}: {e}") from e
-        if names:
-            if not isinstance(names[0], str):
+        if calls:
+            name, arguments = calls[0]
+            if not isinstance(name, str):
                 raise _unexpected_reply(self.name, self.client.base_url, "a tool call without a name")
-            return Choice(tool=names[0], raw=resp)
+            return Choice(tool=name, raw=resp, arguments=_json_arguments(arguments))
         return Choice(tool=None, raw=resp, error=problem)
 
     def complete(self, prompt: str) -> str:
@@ -453,7 +481,9 @@ class FakeProvider:
         pick = self.rng.choice(sorted(n for n, s in scores.items() if s == best))
         if self.rng.random() < self.flip_rate:
             pick = self.rng.choice(tools.names())
-        return Choice(tool=pick)
+        # Fill each required argument with a placeholder, so argument checks have data.
+        required = tools.get(pick).required_parameters
+        return Choice(tool=pick, arguments={p: "value" for p in required})
 
     def complete(self, prompt: str) -> str:
         self.usage.add(len(prompt) // 4, 64)

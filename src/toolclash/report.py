@@ -30,6 +30,7 @@ from .bench import BenchRun
 from .fileio import read_text, write_text
 
 NONE = "(none)"
+MAX_MATRIX_LABELS = 12  # above this many rows/columns the full matrix is unreadable
 
 
 class ToolStats(BaseModel):
@@ -41,6 +42,9 @@ class ToolStats(BaseModel):
     stability: float
     flip_rate: float
     excluded: int = 0  # samples for this tool with no usable answer (not in the numbers above)
+    first_steps: int = 0  # samples counted as right because they picked a sensible first step
+    args_checked: int = 0  # right picks whose arguments were reported and checked
+    args_ok: int = 0  # ... of which the arguments matched the tool's schema
 
 
 class PairStats(BaseModel):
@@ -66,6 +70,10 @@ class Summary(BaseModel):
     # Samples with no usable answer (reason -> count), left out of every number above.
     excluded: dict[str, int] = Field(default_factory=dict)
     tracks_errors: bool = False  # see BenchRun.tracks_errors
+    # "expected -> picked" -> count, for picks of a sensible first step (counted as right).
+    first_steps: dict[str, int] = Field(default_factory=dict)
+    # tool -> problem -> count, for right picks whose arguments did not match the schema.
+    arg_problems: dict[str, dict[str, int]] = Field(default_factory=dict)
 
     def save(self, path: str | Path) -> None:
         write_text(path, self.model_dump_json(indent=2))
@@ -91,12 +99,25 @@ def summarize(run: BenchRun) -> Summary:
     expected_of: dict[str, str] = {}
     excluded: Counter[str] = Counter()
     excluded_for: Counter[str] = Counter()
+    first_steps: Counter[str] = Counter()
+    first_steps_for: Counter[str] = Counter()
+    args_checked: Counter[str] = Counter()
+    args_ok: Counter[str] = Counter()
+    arg_problems: dict[str, Counter[str]] = defaultdict(Counter)
     for pick in run.picks:
         if pick.error:  # truncated / refused: no decision was made, so it is not a pick at all
             excluded[pick.error] += 1
             excluded_for[_label(pick.expected)] += 1
             continue
         exp, got = _label(pick.expected), _label(pick.picked)
+        if pick.first_step:  # a sensible first step, e.g. looking someone up before emailing them
+            first_steps[f"{exp} -> {got}"] += 1
+            first_steps_for[exp] += 1
+            got = exp
+        elif got == exp and exp != NONE and pick.arguments is not None:
+            args_checked[exp] += 1
+            args_ok[exp] += not pick.arg_problems
+            arg_problems[exp].update(pick.arg_problems)
         for name in (exp, got):
             if name not in matrix:  # a name outside the tool list, e.g. a hallucinated tool
                 labels.append(name)
@@ -127,6 +148,9 @@ def summarize(run: BenchRun) -> Summary:
             stability=sum(majority_shares) / len(majority_shares) if majority_shares else 0.0,
             flip_rate=flips / len(qids) if qids else 0.0,
             excluded=excluded_for[name],
+            first_steps=first_steps_for[name],
+            args_checked=args_checked[name],
+            args_ok=args_ok[name],
         )
 
     pairs = []
@@ -160,6 +184,8 @@ def summarize(run: BenchRun) -> Summary:
         usage=run.usage,
         excluded=dict(excluded),
         tracks_errors=run.tracks_errors,
+        first_steps=dict(first_steps),
+        arg_problems={tool: dict(problems) for tool, problems in arg_problems.items() if problems},
     )
 
 
@@ -180,12 +206,17 @@ def print_summary(
     prices: tuple[float, float] | None = None,
     *,
     ascii_only: bool = False,
+    full_matrix: bool | None = None,
 ) -> None:
     """Print the report. ``ascii_only`` draws tables, arrows and dots in plain ASCII.
 
     The CLI asks for that when output goes to a file or pipe: Windows PowerShell 5.1
     decodes redirected output with an old code page that garbles box-drawing characters.
+    ``full_matrix`` None shows the confusion matrix only for up to 12 labels; larger tool
+    sets get a list of their top confusions instead, which stays readable.
     """
+    if full_matrix is None:
+        full_matrix = len(s.labels) <= MAX_MATRIX_LABELS
     console = console or Console()
     pct = _pct
     arrow, dot = ("->", ".") if ascii_only else ("→", "·")
@@ -214,41 +245,83 @@ def print_summary(
     has_tool_data = any(st.samples for st in s.tools.values())
     overall = pct(s.overall_accuracy) if has_tool_data else "n/a"
     over = "n/a" if s.over_trigger_rate is None else pct(s.over_trigger_rate)
-    console.print(f"overall accuracy {overall}   over-trigger rate {over}\n")
+    console.print(f"overall accuracy {overall}   over-trigger rate {over}")
+    if s.first_steps:
+        steps = ", ".join(f"{escape(k.replace(' -> ', f' {arrow} '))} x{n}" for k, n in
+                          sorted(s.first_steps.items(), key=lambda kv: -kv[1]))
+        console.print(
+            f"{sum(s.first_steps.values())} samples picked a sensible first step instead of the "
+            f"expected tool, counted as right: {steps}", soft_wrap=True,
+        )
+    console.print()
 
-    m = Table(title="Confusion matrix (rows: expected, columns: picked)", box=table_box)
-    m.add_column("expected \\ picked", style="bold")
-    for col in s.labels:
-        m.add_column(escape(col), justify="right")
-    for row in s.labels:
-        cells = []
+    if full_matrix:
+        m = Table(title="Confusion matrix (rows: expected, columns: picked)", box=table_box)
+        m.add_column("expected \\ picked", style="bold")
         for col in s.labels:
-            n = s.matrix.get(row, {}).get(col, 0)
-            if n == 0:
-                cells.append(f"[dim]{dot}[/dim]")
-            elif row == col:
-                cells.append(f"[green]{n}[/green]")
-            else:
-                cells.append(f"[red]{n}[/red]")
-        m.add_row(escape(row), *cells)
-    show(m)
+            m.add_column(escape(col), justify="right")
+        for row in s.labels:
+            cells = []
+            for col in s.labels:
+                n = s.matrix.get(row, {}).get(col, 0)
+                if n == 0:
+                    cells.append(f"[dim]{dot}[/dim]")
+                elif row == col:
+                    cells.append(f"[green]{n}[/green]")
+                else:
+                    cells.append(f"[red]{n}[/red]")
+            m.add_row(escape(row), *cells)
+        show(m)
+    else:
+        confusions = sorted(
+            ((n, row, col) for row, cols in s.matrix.items() for col, n in cols.items() if n and row != col),
+            key=lambda c: (-c[0], c[1], c[2]),
+        )
+        if confusions:
+            c = Table(title=f"Top confusions ({len(s.labels) - 1} tools; --matrix shows the full matrix)",
+                      box=table_box)
+            for col in ("expected", "picked instead", "samples", "share of expected"):
+                c.add_column(col, justify="right" if col in ("samples", "share of expected") else "left")
+            for n, row, col in confusions[: max(max_pairs, 10)]:
+                asked = sum(s.matrix.get(row, {}).values())
+                c.add_row(escape(row), escape(col), str(n), pct(n / asked) if asked else "n/a")
+            show(c)
+        else:
+            console.print(f"no confusions among {len(s.labels) - 1} tools\n")
 
+    show_args = any(st.args_checked for st in s.tools.values())
     t = Table(title="Per tool", box=table_box)
-    for col in ("tool", "questions", "accuracy", "stability", "flip rate"):
+    columns = ["tool", "questions", "accuracy", "stability", "flip rate"] + (["args ok"] if show_args else [])
+    for col in columns:
         t.add_column(col, justify="right" if col != "tool" else "left")
     for st in s.tools.values():
+        args = [pct(st.args_ok / st.args_checked) if st.args_checked else "n/a"] if show_args else []
         if st.samples:
             t.add_row(
                 escape(st.tool), str(st.questions), pct(st.accuracy), pct(st.stability),
-                pct(st.flip_rate),
+                pct(st.flip_rate), *args,
             )
         else:  # no data is not the same as 0% accurate
-            t.add_row(escape(st.tool), str(st.questions), "n/a", "n/a", "n/a")
+            t.add_row(escape(st.tool), str(st.questions), "n/a", "n/a", "n/a", *args)
     show(t)
 
-    p = Table(title=f"Most confused pairs (top {max_pairs})", box=table_box)
-    for col in ("A", "B", f"A{arrow}B", f"B{arrow}A", "mutual confusion"):
-        p.add_column(col, justify="right" if col not in ("A", "B") else "left")
-    for ps in s.pairs[:max_pairs]:
-        p.add_row(escape(ps.a), escape(ps.b), str(ps.a_to_b), str(ps.b_to_a), pct(ps.mutual_confusion))
-    show(p)
+    if s.arg_problems:
+        a = Table(title="Argument problems (right tool, arguments not matching its schema)", box=table_box)
+        for col in ("tool", "problem", "samples"):
+            a.add_column(col, justify="right" if col == "samples" else "left")
+        problems = sorted(((n, tool, problem) for tool, ps in s.arg_problems.items() for problem, n in ps.items()),
+                          key=lambda x: (-x[0], x[1], x[2]))
+        for n, tool, problem in problems[:10]:
+            a.add_row(escape(tool), escape(problem), str(n))
+        show(a)
+
+    confused = [ps for ps in s.pairs if ps.a_to_b or ps.b_to_a]
+    if confused:
+        p = Table(title=f"Most confused pairs (top {max_pairs})", box=table_box)
+        for col in ("A", "B", f"A{arrow}B", f"B{arrow}A", "mutual confusion"):
+            p.add_column(col, justify="right" if col not in ("A", "B") else "left")
+        for ps in confused[:max_pairs]:
+            p.add_row(escape(ps.a), escape(ps.b), str(ps.a_to_b), str(ps.b_to_a), pct(ps.mutual_confusion))
+        show(p)
+    else:
+        console.print("no tool pair was confused")

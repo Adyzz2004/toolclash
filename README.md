@@ -82,7 +82,8 @@ overlapping descriptions, for trying this out.
 
 | Number | Meaning |
 |---|---|
-| **accuracy** | share of samples where the right tool was picked |
+| **accuracy** | share of samples where the right tool was picked, or a sensible first step (see below) |
+| **args ok** | share of right picks whose arguments match the tool's schema: required fields present, right types, allowed values |
 | **stability** | average agreement with the majority pick per question; 100% = every repeat gave the same answer |
 | **flip rate** | share of a tool's questions where the repeats disagreed — "correct but shaky" |
 | **mutual confusion (A, B)** | (A→B + B→A) / all picks for A and B — the pairs whose descriptions need work |
@@ -93,6 +94,26 @@ token limit or it refused, is not counted as "called no tool": `run` warns about
 `report` leaves it out of every number and says how many there were. If a run stops part
 way (API error, Ctrl-C), the picks made so far are kept in `run.partial.json` next to the
 output file. Files are always read and written as UTF-8, on every platform.
+
+**First steps.** Some requests take two calls: to email Dana you may first look up her
+address. When writing a question, the generator also lists tools that are a sensible
+*first* call for it. Picking one of those counts as right, is not a confusion, and
+`report` lists how often it happened.
+
+**Arguments.** For every right pick, the arguments the model passed are checked against
+the tool's schema; `report` shows an "args ok" column and the most common problems
+(e.g. `'to' should be array, got str`). Only the top level of the arguments is checked.
+
+**Realistic questions.** About a third of generated requests are written the way people
+really type: vague, casual, indirect, with a typo or a missing detail. `--clean` turns
+this off.
+
+**Big tool sets and real agents.** `--concurrency N` sends N requests at once. Mind your
+API rate limits: every request carries all tool definitions (about 5,000 tokens for 30
+tools), so a limit such as 500,000 input tokens per minute allows only ~100 requests a
+minute; rate-limited requests are retried up to 6 times, waiting as the API asks. `--system-prompt prompt.txt` tests with your agent's own system prompt
+instead of a generic one. With more than 11 tools, `report` lists the top confusions
+instead of the full matrix (`--matrix` forces it).
 
 ## Anti-cheating rules built in
 
