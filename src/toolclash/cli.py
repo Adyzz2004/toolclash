@@ -179,16 +179,26 @@ def generate(
     heldout: Annotated[
         float, typer.Option(min=0.0, max=1.0, help="Fraction of questions kept for the held-out set.")
     ] = 0.3,
+    pairs_by: Annotated[
+        str,
+        typer.Option(
+            "--pairs-by",
+            help="How to choose the tricky pairs: 'model' (the generator judges what is easy to "
+            "confuse) or 'names' (most shared words in tool and argument names).",
+        ),
+    ] = "model",
 ) -> None:
     """Generate test questions from the tool schemas (descriptions are hidden from the generator)."""
     _utf8_output()
     try:
+        if pairs_by not in ("model", "names"):
+            raise ValueError(f"--pairs-by must be 'model' or 'names', not {pairs_by!r}")
         _check_output_path(out)
         toolset = load_tools(tools)
         gen = get_provider(provider)
         qs = generate_questions(
             toolset, gen, per_tool=per_tool, pairs=pairs, per_pair=per_pair,
-            no_tool=no_tool, heldout_fraction=heldout,
+            no_tool=no_tool, heldout_fraction=heldout, pairs_by=pairs_by,  # type: ignore[arg-type]
         )
         if not qs.questions:  # (not _fail here: typer.Exit is a RuntimeError, caught below)
             raise ValueError("nothing to generate: --per-tool, --pairs and --no-tool are all 0")
@@ -202,6 +212,11 @@ def generate(
         f"(direct {kinds['direct']}, ambiguous {kinds['ambiguous']}, no-tool {kinds['no_tool']}; "
         f"{held} held out)  generator={escape(gen.name)}  calls={gen.usage.calls}"
     )
+    tricky = list(dict.fromkeys(
+        f"{q.expected} / {q.distractor}" for q in qs.questions if q.kind == "ambiguous" and q.expected < q.distractor
+    ))
+    if tricky:
+        console.print(f"tricky pairs ({pairs_by}): {escape(', '.join(tricky))}", soft_wrap=True)
 
 
 @app.command()

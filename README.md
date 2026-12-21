@@ -98,7 +98,10 @@ output file. Files are always read and written as UTF-8, on every platform.
 
 - Questions are generated from **name + schema only**; descriptions are hidden from the generator.
 - `run` warns if the generator and the benched model are the same.
-- Ambiguous questions target the **most similar tool pairs** ("route to A, easy to mistake for B").
+- Ambiguous questions target the **tool pairs easiest to confuse** ("route to A, easy to mistake for B").
+  The generator picks those pairs by meaning, from names and schemas only, so look-alikes
+  whose names share no words (`create_event` / `schedule_meeting`) are caught too.
+  `--pairs-by names` uses shared words in the names instead; an unusable reply falls back to it.
 - **No-tool** questions measure over-triggering.
 - Every question is hashed into a `dev` or `heldout` split; tune on `dev`, report on `heldout`.
 

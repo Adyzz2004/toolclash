@@ -9,8 +9,12 @@ Anti-cheating rules, all enforced here:
 * The generator should be a **different model** from the one being benched
   (that is the caller's job: pass a different provider to ``generate_questions``
   and ``run_bench``).
-* **Ambiguous** questions are written for the pairs of tools whose schemas look
-  most alike: "route to A, but easy to mistake for B".
+* **Ambiguous** questions are written for the pairs of tools that are easiest to
+  confuse: "route to A, but easy to mistake for B". By default the generator model
+  picks those pairs by meaning (``confusable_pairs``), from names and schemas only;
+  ``pairs_by="names"`` uses word overlap between names instead (``similar_pairs``),
+  which misses look-alikes with different words such as create_event and
+  schedule_meeting.
 * **No-tool** questions are requests none of the tools can handle; picking any
   tool for them is over-triggering.
 * Every question is assigned to a ``dev`` or ``heldout`` split by a stable hash of
@@ -34,6 +38,7 @@ from .providers import Provider, _tool_words
 
 Kind = Literal["direct", "ambiguous", "no_tool"]
 Split = Literal["dev", "heldout"]
+PairsBy = Literal["model", "names"]
 
 
 class Question(BaseModel):
@@ -79,6 +84,7 @@ def generate_questions(
     per_pair: int = 3,
     no_tool: int = 5,
     heldout_fraction: float = 0.3,
+    pairs_by: PairsBy = "model",
 ) -> QuestionSet:
     questions: list[Question] = []
 
@@ -86,7 +92,10 @@ def generate_questions(
         for i, text in enumerate(_ask(provider, _direct_prompt(tool, per_tool), per_tool)):
             questions.append(_make(f"{tool.name}-direct-{i}", text, tool.name, "direct", None, heldout_fraction))
 
-    for a, b in similar_pairs(tools, pairs) if per_pair > 0 else []:
+    chosen: list[tuple[Tool, Tool]] = []
+    if per_pair > 0 and pairs > 0:
+        chosen = confusable_pairs(tools, provider, pairs) if pairs_by == "model" else similar_pairs(tools, pairs)
+    for a, b in chosen:
         for target, other in ((a, b), (b, a)):
             prompt = _ambiguous_prompt(target, other, per_pair)
             for i, text in enumerate(_ask(provider, prompt, per_pair)):
@@ -109,6 +118,52 @@ def similar_pairs(tools: ToolSet, k: int) -> list[tuple[Tool, Tool]]:
         scored.append((score, a, b))
     scored.sort(key=lambda s: (-s[0], s[1].name, s[2].name))
     return [(a, b) for _, a, b in scored[:k]]
+
+
+def confusable_pairs(tools: ToolSet, provider: Provider, k: int) -> list[tuple[Tool, Tool]]:
+    """The k pairs a model judges easiest to confuse by meaning, most confusable first.
+
+    The model sees names and argument schemas only, like every generator prompt. Pairs
+    naming unknown tools, a tool with itself, or a pair already listed are dropped; if
+    the reply gives fewer than k usable pairs, the rest come from ``similar_pairs``.
+    """
+    if k <= 0 or len(tools) < 2:
+        return []
+    by_name = {t.name: t for t in tools.tools}
+    chosen: list[tuple[Tool, Tool]] = []
+    seen: set[frozenset[str]] = set()
+
+    def add(a: str, b: str) -> None:
+        key = frozenset((a, b))
+        if a != b and a in by_name and b in by_name and key not in seen and len(chosen) < k:
+            seen.add(key)
+            chosen.append((by_name[a], by_name[b]))
+
+    for a, b in parse_pairs(provider.complete(_pairs_prompt(tools, k))):
+        add(a, b)
+    for a, b in similar_pairs(tools, len(tools) * (len(tools) - 1) // 2):
+        add(a.name, b.name)
+    return chosen
+
+
+def parse_pairs(text: str) -> list[tuple[str, str]]:
+    """Pull [["a", "b"], ...] out of a model reply, tolerating prose and code fences."""
+    decoder = json.JSONDecoder()
+    for start in (i for i, ch in enumerate(text) if ch == "["):
+        try:
+            data, _ = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(data, list):
+            continue
+        pairs = [
+            (item[0], item[1])
+            for item in data
+            if isinstance(item, list) and len(item) == 2 and all(isinstance(x, str) for x in item)
+        ]
+        if pairs:
+            return pairs
+    return []
 
 
 # --- prompts ----------------------------------------------------------------------------
@@ -150,6 +205,19 @@ def _ambiguous_prompt(target: Tool, distractor: Tool, n: int) -> str:
             "target": _schema_view(target),
             "distractor": _schema_view(distractor),
         },
+    )
+
+
+def _pairs_prompt(tools: ToolSet, k: int) -> str:
+    request = {"task": "pairs", "k": k, "tools": [_schema_view(t) for t in tools.tools]}
+    return (
+        "Below are the tools an AI assistant can call, shown as name and argument schema "
+        f"only. List the {k} pairs of tools that are easiest to confuse: pairs where a "
+        "realistic user request could plausibly be meant for either one, even if their "
+        "names share no words. Put the most confusable pair first.\n\n"
+        f"<request>\n{json.dumps(request, indent=2)}\n</request>\n\n"
+        'Reply with a JSON array of two-element arrays of tool names, e.g. [["a", "b"], '
+        '["c", "d"]]. No prose, no code fences.'
     )
 
 

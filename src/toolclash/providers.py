@@ -463,6 +463,8 @@ class FakeProvider:
         req = json.loads(match.group(1))
         if req["task"] == "improve":  # improve.py: return {tool: new description}
             return json.dumps(_fake_rewrite(req))
+        if req["task"] == "pairs":  # questions.confusable_pairs: rank by shared words
+            return json.dumps(_fake_pairs(req))
         task, n = req["task"], int(req["n"])
         if task == "direct":
             lines = _fake_direct(req["tool"], n)
@@ -505,6 +507,22 @@ def _fake_ambiguous(target: dict[str, Any], distractor: dict[str, Any], n: int) 
         f"I want to {_verb(target)} (something like {_verb(distractor)}), {_args(target, i)}."
         for i in range(n)
     ]
+
+
+def _fake_pairs(req: dict[str, Any]) -> list[list[str]]:
+    """The fake's notion of confusable: most shared name and argument words (as similar_pairs)."""
+    tools = req.get("tools", [])
+    words = {
+        t["name"]: _words(t["name"]) | {w for p in (t.get("parameters") or {}).get("properties", {}) for w in _words(p)}
+        for t in tools
+    }
+    scored = []
+    for i, a in enumerate(tools):
+        for b in tools[i + 1 :]:
+            wa, wb = words[a["name"]], words[b["name"]]
+            scored.append((len(wa & wb) / len(wa | wb) if wa | wb else 0.0, a["name"], b["name"]))
+    scored.sort(key=lambda s: (-s[0], s[1], s[2]))
+    return [[a, b] for _, a, b in scored[: int(req.get("k", 3))]]
 
 
 def _fake_rewrite(req: dict[str, Any]) -> dict[str, str]:
